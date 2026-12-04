@@ -172,6 +172,57 @@ function rawAttr(smart, id) {
 }
 
 let smartCache = {at: 0, value: null};
+let smartType = null;   // smartctl -d type that worked: '' (auto) or 'sat'
+let lastLogged = null;  // last state written to the log, so only changes are logged
+
+const LOG = '[mockStorageAPIClient]';
+const RISK_NAMES = {1: 'SMART check failed', 3: 'reallocated sectors', 5: 'pending/uncorrectable sectors'};
+
+async function querySmart(device) {
+    if (smartType !== null) {
+        const smart = await readSmart(device, smartType);
+        if (smart) {
+            return smart;
+        }
+    }
+    // Auto-detect first; USB-SATA bridges usually need -d sat.
+    for (const type of ['', 'sat']) {
+        const smart = await readSmart(device, type);
+        if (smart) {
+            smartType = type;
+            return smart;
+        }
+    }
+    return null;
+}
+
+// Log only when the reported state changes, not on every refresh.
+function logState(device, disk) {
+    let state;
+    let message;
+    if (! disk) {
+        state = 'placeholder';
+        message = `${LOG} No SMART data from ${device} (tried auto and -d sat); showing placeholder disks`;
+    } else {
+        state = `${disk.status}:${disk.riskReasons.join(',')}`;
+        const name = `${disk.smartInfo.model} (${disk.smartInfo.serial}) on ${device} via ${smartType ? `-d ${smartType}` : 'auto-detect'}`;
+        if (disk.status === HEALTH.HEALTHY) {
+            message = `${LOG} Reporting ${name}: healthy`;
+        } else {
+            const reasons = disk.riskReasons.map((r) => RISK_NAMES[r] || r).join(', ');
+            message = `${LOG} Reporting ${name}: ${disk.status === HEALTH.BROKEN ? 'BROKEN' : 'AT RISK'} (${reasons})`;
+        }
+    }
+    if (state === lastLogged) {
+        return;
+    }
+    lastLogged = state;
+    if (! disk || disk.status !== HEALTH.HEALTHY) {
+        console.warn(message);
+    } else {
+        console.log(message);
+    }
+}
 
 // Returns null when the drive's SMART data can't be read.
 async function getRealDisk() {
@@ -180,12 +231,14 @@ async function getRealDisk() {
     }
 
     const device = storageDiskDevice();
-    // Auto-detect first; USB-SATA bridges usually need -d sat.
-    const smart = await readSmart(device, '') || await readSmart(device, 'sat');
+    const smart = await querySmart(device);
 
     if (! smart) {
         // Drive asleep or query failed: keep the last real reading, if any.
         smartCache.at = Date.now();
+        if (! smartCache.value) {
+            logState(device, null);
+        }
         return smartCache.value;
     }
 
@@ -224,6 +277,7 @@ async function getRealDisk() {
         },
     };
     smartCache = {at: Date.now(), value};
+    logState(device, value);
     return value;
 }
 

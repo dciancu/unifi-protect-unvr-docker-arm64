@@ -48,24 +48,42 @@ class MockGrpcResponse {
     }
 }
 
-// Mimics a gRPC ReadableStream (supports both objects and Promises)
+// How often streams built from a data function re-send, like the real ustate
+// server-streaming calls. Without this, usage freezes at unifi-core startup.
+const REFRESH_INTERVAL_MS = 30000;
+
+// Mimics a gRPC ReadableStream. `data` is an object, a Promise, or a function
+// returning either; a function is called again every REFRESH_INTERVAL_MS.
 class MockGrpcStream extends EventEmitter {
-    constructor(methodName, dataPromise) {
+    constructor(methodName, data) {
         super();
         this.methodName = methodName;
         this.cancelled = false;
+        this.timer = null;
 
-        // Resolve immediately or once the system command finishes
-        Promise.resolve(dataPromise)
-            .then((data) => {
-                this.emitData(data);
-            })
-            .catch((err) => {
-                this.emitError(err);
-            });
+        const send = () => {
+            // Resolve immediately or once the system command finishes
+            Promise.resolve(typeof data === 'function' ? data() : data)
+                .then((value) => {
+                    this.emitData(value);
+                })
+                .catch((err) => {
+                    this.emitError(err);
+                });
+        };
+
+        send();
+        if (typeof data === 'function') {
+            this.timer = setInterval(send, REFRESH_INTERVAL_MS);
+            this.timer.unref?.();
+        }
     }
 
     cancel() {
+        if (this.timer) {
+            clearInterval(this.timer);
+            this.timer = null;
+        }
         if (! this.cancelled) {
             this.cancelled = true;
             this.emit('close');
@@ -108,7 +126,7 @@ export class StorageAPIClient {
     // --- Mocked gRPC Endpoints ---
 
     spaceState(request) {
-        const dataPromise = getSrvSpace().then((space) => ({
+        const dataPromise = () => getSrvSpace().then((space) => ({
             spaceList: [
                 {
                     device: 'md3',
@@ -158,7 +176,7 @@ export class StorageAPIClient {
     }
 
     diskState(request) {
-        const dataPromise = getSrvSpace().then((space) => ({
+        const dataPromise = () => getSrvSpace().then((space) => ({
             slotList: [
                 {
                     index: 1,

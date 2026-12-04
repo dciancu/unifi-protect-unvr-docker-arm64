@@ -119,6 +119,7 @@ services:
 #      - DEBUG_UNIFI_CORE=true
 ```
 `STORAGE_DISK` should point to your disk holding the `storage` folder volume (see `docker-compose.yml`). **Make sure you have access to the device inside the container**, or mount it using `devices` key in `docker-compose.override.yml`.  
+If SMART can be read from it (auto-detected, or `-d sat` for USB-SATA enclosures), the console's Storage page shows the real drive's model, serial, temperature, power-on hours and SMART health in slot 1, and a drive with failed SMART, reallocated or uncorrectable sectors is shown as at risk. Otherwise the default placeholder disks are shown.  
 `DEVICE` - check [ubnt-tools](files/sbin/ubnt-tools) script for working devices (note: network interfaces may require manual configuration).  
 Protect video is at `/srv` volume inside container.
 

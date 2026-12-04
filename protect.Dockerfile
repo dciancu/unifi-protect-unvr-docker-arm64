@@ -197,6 +197,9 @@ RUN \
     && chown root:root /etc/sudoers.d/* \
     && echo -e '\n\nexport PGHOST=127.0.0.1\n' >> /usr/lib/ulp-go/scripts/envs.sh
 
+# Keep the real smartctl (installed with unifi-core) before files/usr replaces it
+# with the mock; the mock passes JSON (-j) requests through to it.
+RUN cp -a /usr/sbin/smartctl /usr/sbin/smartctl.real
 COPY files/sbin /sbin/
 COPY files/usr /usr/
 

@@ -1,5 +1,6 @@
 import {EventEmitter} from 'events';
-import {exec} from 'child_process';
+import {exec, execFile} from 'child_process';
+import {readFileSync} from 'fs';
 
 // Helper to run the system df command and parse srv space
 function getSrvSpace() {
@@ -35,6 +36,252 @@ function getSrvSpace() {
             });
         });
     });
+}
+
+// Invented two-disk layout, used when the real drive's SMART data can't be read.
+function fakeDiskSlots(space) {
+    return {
+        slotList: [
+            {
+                index: 1,
+                state: 3, // SlotState.SLOT_STATE_PRESENT -> "PRESENT"
+                disk: {
+                    device: '/dev/sda',
+                    status: 1, // DeviceHealthStatus.DEVICE_HEALTH_STATUS_HEALTHY -> "healthy"
+                    info: {
+                        smartInfo: {
+                            type: 1,         // DiskType.DISK_TYPE_HDD -> "HDD"
+                            protocol: 1,     // DiskProtocol.DISK_PROTOCOL_SATA -> "sata"
+                            sectorFormat: 2, // DiskSectorFormat.DISK_SECTOR_FORMAT_512N -> "512n"
+                            firmware: 'WD10FFBX',
+                            model: 'WDC WD10EFAX-68KN9N0',
+                            serial: 'WD-W1C2E3G4',
+                            sizeBytes: space.totalBytes, // Matched dynamically with host srv size
+                            hdd: {rpm: 5400},
+                            sata: {version: 'SATA 3.0'}
+                        },
+                        smartAttr: {
+                            hdd: {badSectorCount: 0},
+                            powerOnHours: 12000,
+                            temperatureCelsius: 32
+                        },
+                        raidState: 2,       // DiskRaidState.DISK_RAID_STATE_ACTIVE
+                        assignmentState: 3, // DiskAssignmentState.DISK_ASSIGNMENT_STATE_ASSIGNED -> "assigned" (initialized)
+                        abnormalInfo: {
+                            riskReasonsList: [],
+                            incompatibleReasonsList: []
+                        }
+                    },
+                    stats: {},
+                    identifier: 'wd-w1c2e3g4-identifier'
+                }
+            },
+            {
+                index: 2,
+                state: 3, // SlotState.SLOT_STATE_PRESENT -> "PRESENT"
+                disk: {
+                    device: '/dev/sdb',
+                    status: 1, // DeviceHealthStatus.DEVICE_HEALTH_STATUS_HEALTHY -> "healthy"
+                    info: {
+                        smartInfo: {
+                            type: 1,         // DiskType.DISK_TYPE_HDD -> "HDD"
+                            protocol: 1,     // DiskProtocol.DISK_PROTOCOL_SATA -> "sata"
+                            sectorFormat: 2, // DiskSectorFormat.DISK_SECTOR_FORMAT_512N -> "512n"
+                            firmware: 'WD10FFBX',
+                            model: 'WDC WD10EFAX-68KN9N0',
+                            serial: 'WD-W5F6G7H8',
+                            sizeBytes: space.totalBytes, // Matched dynamically with host srv size
+                            hdd: {rpm: 5400},
+                            sata: {version: 'SATA 3.0'}
+                        },
+                        smartAttr: {
+                            hdd: {badSectorCount: 0},
+                            powerOnHours: 11950,
+                            temperatureCelsius: 33
+                        },
+                        raidState: 2,       // DiskRaidState.DISK_RAID_STATE_ACTIVE
+                        assignmentState: 3, // DiskAssignmentState.DISK_ASSIGNMENT_STATE_ASSIGNED -> "assigned" (initialized)
+                        abnormalInfo: {
+                            riskReasonsList: [],
+                            incompatibleReasonsList: []
+                        }
+                    },
+                    stats: {},
+                    identifier: 'wd-w5f6g7h8-identifier'
+                }
+            }
+        ]
+    };
+}
+
+// --- Real disk identity and SMART for diskState ---------------------------
+// Report the physical drive behind STORAGE_DISK in slot 1 with its real model,
+// serial and SMART health. If SMART can't be read (no device access, NFS,
+// macOS volumes, ...), fall back to the invented disks above. unifi-core runs
+// unprivileged, but its sudoers rule already allows /usr/sbin/smartctl; that
+// mock hands `-j` (JSON) calls to the real binary, /usr/sbin/smartctl.real.
+const SMART_CACHE_MS = 5 * 60 * 1000; // SMART changes slowly, don't query every 30 s
+// What to put in the second UNVR slot: 'empty' (no disk) or 'placeholder'.
+const SECOND_SLOT = 'empty';
+
+// DeviceHealthStatus / DiskRiskReason values from unifi/firmware/storage/v2
+const HEALTH = {HEALTHY: 1, AT_RISK: 2, BROKEN: 3};
+const RISK = {
+    SMART_CHECK_FAILED: 1,
+    TOO_MANY_BAD_SECTORS: 3,
+    TOO_MANY_UNCORRECTABLE_SECTORS: 5,
+};
+
+// Whole disk behind STORAGE_DISK (see storage_disk.sh): /dev/sda1 -> /dev/sda.
+function storageDiskDevice() {
+    let disk = '/dev/sda';
+    try {
+        const match = readFileSync('/etc/default/storage_disk', 'utf8').match(/^STORAGE_DISK=(\S+)/m);
+        if (match) {
+            disk = match[1];
+        }
+    } catch {
+        // keep default
+    }
+    return disk.replace(/(nvme\d+n\d+|mmcblk\d+)p\d+$/, '$1').replace(/^(\/dev\/[a-z]+)\d+$/, '$1');
+}
+
+function readSmart(device, type) {
+    const args = ['-n', '/usr/sbin/smartctl', '-j', '-n', 'standby', '-i', '-H', '-A', '-l', 'error'];
+    if (type) {
+        args.push('-d', type);
+    }
+    args.push(device);
+    return new Promise((resolve) => {
+        execFile('sudo', args, {timeout: 20000}, (err, stdout) => {
+            // smartctl's exit status is a bit mask and is non-zero for many
+            // healthy drives, so only the JSON decides.
+            try {
+                const smart = JSON.parse(stdout);
+                resolve(smart.model_name ? smart : null);
+            } catch {
+                resolve(null);
+            }
+        });
+    });
+}
+
+function rawAttr(smart, id) {
+    const attr = smart?.ata_smart_attributes?.table?.find((a) => a.id === id);
+    return attr ? Number(attr.raw?.value) || 0 : 0;
+}
+
+let smartCache = {at: 0, value: null};
+
+// Returns null when the drive's SMART data can't be read.
+async function getRealDisk() {
+    if (Date.now() - smartCache.at < SMART_CACHE_MS) {
+        return smartCache.value;
+    }
+
+    const device = storageDiskDevice();
+    // Auto-detect first; USB-SATA bridges usually need -d sat.
+    const smart = await readSmart(device, '') || await readSmart(device, 'sat');
+
+    if (! smart) {
+        // Drive asleep or query failed: keep the last real reading, if any.
+        smartCache.at = Date.now();
+        return smartCache.value;
+    }
+
+    const space = await getSrvSpace();
+    const passed = smart.smart_status?.passed !== false;
+    const badSectors = rawAttr(smart, 5);                         // Reallocated_Sector_Ct
+    const pending = rawAttr(smart, 197);                          // Current_Pending_Sector
+    const uncorrectable = Math.max(rawAttr(smart, 198), pending); // Offline_Uncorrectable
+
+    const riskReasons = [];
+    if (! passed) riskReasons.push(RISK.SMART_CHECK_FAILED);
+    if (badSectors > 0) riskReasons.push(RISK.TOO_MANY_BAD_SECTORS);
+    if (uncorrectable > 0) riskReasons.push(RISK.TOO_MANY_UNCORRECTABLE_SECTORS);
+
+    const value = {
+        device,
+        status: ! passed ? HEALTH.BROKEN : (riskReasons.length ? HEALTH.AT_RISK : HEALTH.HEALTHY),
+        riskReasons,
+        smartInfo: {
+            model: smart.model_name,
+            serial: smart.serial_number || '',
+            firmware: smart.firmware_version || '',
+            sizeBytes: smart.user_capacity?.bytes || space.totalBytes,
+            rpm: Number(smart.rotation_rate) || 0,
+            sata: smart.sata_version?.string || '',
+            ata: smart.ata_version?.string || '',
+        },
+        smartAttr: {
+            passed,
+            temperature: smart.temperature?.current || 0,
+            powerOnHours: smart.power_on_time?.hours || 0,
+            errorLog: smart.ata_smart_error_log?.summary?.count || 0,
+            readErrors: rawAttr(smart, 1),
+            uncorrectable,
+            badSectors,
+        },
+    };
+    smartCache = {at: Date.now(), value};
+    return value;
+}
+
+function diskSlot(index, disk) {
+    const ssd = disk.smartInfo.rpm === 0 && disk.smartInfo.serial !== '';
+    return {
+        index,
+        state: 3, // SlotState.SLOT_STATE_PRESENT
+        disk: {
+            device: disk.device,
+            status: disk.status,
+            info: {
+                smartInfo: {
+                    type: ssd ? 2 : 1,  // DiskType: 1 = HDD, 2 = SSD
+                    protocol: 1,        // DiskProtocol.DISK_PROTOCOL_SATA
+                    sectorFormat: 2,    // DiskSectorFormat.DISK_SECTOR_FORMAT_512N
+                    firmware: disk.smartInfo.firmware,
+                    model: disk.smartInfo.model,
+                    serial: disk.smartInfo.serial,
+                    sizeBytes: disk.smartInfo.sizeBytes,
+                    ...(ssd ? {} : {hdd: {rpm: disk.smartInfo.rpm}}),
+                    sata: {version: disk.smartInfo.sata, ataVersion: disk.smartInfo.ata},
+                },
+                smartAttr: {
+                    smartSelfAssessment: disk.smartAttr.passed,
+                    temperatureCelsius: disk.smartAttr.temperature,
+                    powerOnHours: disk.smartAttr.powerOnHours,
+                    failedSmartRequestCount: 0,
+                    smartErrorLogCount: disk.smartAttr.errorLog,
+                    readErrorRate: disk.smartAttr.readErrors,
+                    uncorrectableSectorCount: disk.smartAttr.uncorrectable,
+                    hdd: {badSectorCount: disk.smartAttr.badSectors},
+                },
+                raidState: 2,       // DiskRaidState.DISK_RAID_STATE_ACTIVE
+                assignmentState: 3, // DiskAssignmentState.DISK_ASSIGNMENT_STATE_ASSIGNED
+                abnormalInfo: {
+                    riskReasonsList: disk.riskReasons,
+                    incompatibleReasonsList: [],
+                },
+            },
+            stats: {},
+            identifier: {byId: `${disk.smartInfo.model}_${disk.smartInfo.serial}`.replace(/\s+/g, '_')},
+        },
+    };
+}
+
+function secondSlot(disk) {
+    if (SECOND_SLOT === 'placeholder') {
+        const slot = diskSlot(2, {
+            ...disk,
+            device: '/dev/sdb',
+            riskReasons: [],
+            status: HEALTH.HEALTHY,
+            smartInfo: {...disk.smartInfo, model: 'Virtual mirror (not a real disk)', serial: 'VIRTUAL'},
+        });
+        return slot;
+    }
+    return {index: 2, state: 1}; // SlotState.SLOT_STATE_EMPTY_SLOT
 }
 
 // Helper to mimic gRPC response format
@@ -176,78 +423,12 @@ export class StorageAPIClient {
     }
 
     diskState(request) {
-        const dataPromise = () => getSrvSpace().then((space) => ({
-            slotList: [
-                {
-                    index: 1,
-                    state: 3, // SlotState.SLOT_STATE_PRESENT -> "PRESENT"
-                    disk: {
-                        device: '/dev/sda',
-                        status: 1, // DeviceHealthStatus.DEVICE_HEALTH_STATUS_HEALTHY -> "healthy"
-                        info: {
-                            smartInfo: {
-                                type: 1,         // DiskType.DISK_TYPE_HDD -> "HDD"
-                                protocol: 1,     // DiskProtocol.DISK_PROTOCOL_SATA -> "sata"
-                                sectorFormat: 2, // DiskSectorFormat.DISK_SECTOR_FORMAT_512N -> "512n"
-                                firmware: 'WD10FFBX',
-                                model: 'WDC WD10EFAX-68KN9N0',
-                                serial: 'WD-W1C2E3G4',
-                                sizeBytes: space.totalBytes, // Matched dynamically with host srv size
-                                hdd: {rpm: 5400},
-                                sata: {version: 'SATA 3.0'}
-                            },
-                            smartAttr: {
-                                hdd: {badSectorCount: 0},
-                                powerOnHours: 12000,
-                                temperatureCelsius: 32
-                            },
-                            raidState: 2,       // DiskRaidState.DISK_RAID_STATE_ACTIVE
-                            assignmentState: 3, // DiskAssignmentState.DISK_ASSIGNMENT_STATE_ASSIGNED -> "assigned" (initialized)
-                            abnormalInfo: {
-                                riskReasonsList: [],
-                                incompatibleReasonsList: []
-                            }
-                        },
-                        stats: {},
-                        identifier: 'wd-w1c2e3g4-identifier'
-                    }
-                },
-                {
-                    index: 2,
-                    state: 3, // SlotState.SLOT_STATE_PRESENT -> "PRESENT"
-                    disk: {
-                        device: '/dev/sdb',
-                        status: 1, // DeviceHealthStatus.DEVICE_HEALTH_STATUS_HEALTHY -> "healthy"
-                        info: {
-                            smartInfo: {
-                                type: 1,         // DiskType.DISK_TYPE_HDD -> "HDD"
-                                protocol: 1,     // DiskProtocol.DISK_PROTOCOL_SATA -> "sata"
-                                sectorFormat: 2, // DiskSectorFormat.DISK_SECTOR_FORMAT_512N -> "512n"
-                                firmware: 'WD10FFBX',
-                                model: 'WDC WD10EFAX-68KN9N0',
-                                serial: 'WD-W5F6G7H8',
-                                sizeBytes: space.totalBytes, // Matched dynamically with host srv size
-                                hdd: {rpm: 5400},
-                                sata: {version: 'SATA 3.0'}
-                            },
-                            smartAttr: {
-                                hdd: {badSectorCount: 0},
-                                powerOnHours: 11950,
-                                temperatureCelsius: 33
-                            },
-                            raidState: 2,       // DiskRaidState.DISK_RAID_STATE_ACTIVE
-                            assignmentState: 3, // DiskAssignmentState.DISK_ASSIGNMENT_STATE_ASSIGNED -> "assigned" (initialized)
-                            abnormalInfo: {
-                                riskReasonsList: [],
-                                incompatibleReasonsList: []
-                            }
-                        },
-                        stats: {},
-                        identifier: 'wd-w5f6g7h8-identifier'
-                    }
-                }
-            ]
-        }));
+        const dataPromise = () => getRealDisk().then((disk) => {
+            if (! disk) {
+                return getSrvSpace().then(fakeDiskSlots);
+            }
+            return {slotList: [diskSlot(1, disk), secondSlot(disk)]};
+        });
 
         return this._createStream('diskState', dataPromise);
     }
